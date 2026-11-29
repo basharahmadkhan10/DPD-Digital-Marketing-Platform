@@ -109,7 +109,15 @@ namespace DPDDigitalMarketing.Controllers
             order.OrderDate = DateTime.UtcNow;
             order.Status = "Completed";
             order.TotalAmount = cart.Sum(i => i.Total);
-            order.SaleChannel = string.IsNullOrEmpty(order.SaleChannel) ? "Website" : order.SaleChannel;
+            var referralSource = HttpContext.Session.GetString("Traffic_Source");
+            if (!string.IsNullOrEmpty(referralSource) && (string.IsNullOrEmpty(order.SaleChannel) || order.SaleChannel == "Website"))
+            {
+                order.SaleChannel = referralSource;
+            }
+            else
+            {
+                order.SaleChannel = string.IsNullOrEmpty(order.SaleChannel) ? "Website" : order.SaleChannel;
+            }
 
             foreach (var item in cart)
             {
@@ -123,6 +131,31 @@ namespace DPDDigitalMarketing.Controllers
 
             _context.Orders.Add(order);
             await _context.SaveChangesAsync();
+
+            // Attribute conversion and revenue to matching campaign
+            if (!string.IsNullOrEmpty(referralSource))
+            {
+                var srcRef = referralSource;
+                var totalPaid = order.TotalAmount;
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        using var scope = HttpContext.RequestServices.CreateScope();
+                        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+                        var camp = await db.Campaigns.FirstOrDefaultAsync(c =>
+                            c.Channel.ToLower() == srcRef.ToLower() ||
+                            c.CampaignName.ToLower().Contains(srcRef.ToLower()));
+                        if (camp != null)
+                        {
+                            camp.Conversions += 1;
+                            camp.RevenueGenerated += totalPaid;
+                            await db.SaveChangesAsync();
+                        }
+                    }
+                    catch { }
+                });
+            }
 
             // Persist order document in MongoDB Atlas
             _ = Task.Run(() => _mongoService.SaveOrderAsync(order));

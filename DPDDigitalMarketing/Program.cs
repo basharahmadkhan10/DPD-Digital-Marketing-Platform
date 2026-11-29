@@ -210,6 +210,9 @@ app.UseRouting();
 
 app.UseSession();
 
+// Unit IV: Custom Middleware to capture UTM parameters and track campaign traffic
+app.UseMiddleware<CampaignTrackingMiddleware>();
+
 app.UseAuthentication();
 app.UseAuthorization();
 
