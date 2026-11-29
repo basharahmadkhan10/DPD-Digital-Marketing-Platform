@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
 using DPDDigitalMarketing.Models;
 using DPDDigitalMarketing.ViewModels;
+using DPDDigitalMarketing.Services;
 
 namespace DPDDigitalMarketing.Controllers
 {
@@ -11,15 +12,18 @@ namespace DPDDigitalMarketing.Controllers
         private readonly UserManager<ApplicationUser> _userManager;
         private readonly SignInManager<ApplicationUser> _signInManager;
         private readonly RoleManager<IdentityRole> _roleManager;
+        private readonly IMongoDbService _mongoService;
 
         public AccountController(
             UserManager<ApplicationUser> userManager,
             SignInManager<ApplicationUser> signInManager,
-            RoleManager<IdentityRole> roleManager)
+            RoleManager<IdentityRole> roleManager,
+            IMongoDbService mongoService)
         {
             _userManager = userManager;
             _signInManager = signInManager;
             _roleManager = roleManager;
+            _mongoService = mongoService;
         }
 
         [HttpGet]
@@ -112,6 +116,9 @@ namespace DPDDigitalMarketing.Controllers
                 HttpContext.Session.Remove("DPD_Unlocked_Products");
                 HttpContext.Session.SetString("Customer_Email", user.Email ?? "");
                 TempData["SuccessMessage"] = "Account created successfully! Welcome to DPD Portal.";
+
+                // Persist user account into MongoDB Atlas
+                _ = Task.Run(() => _mongoService.SaveUserAsync(user, roleName));
 
                 if (!string.IsNullOrEmpty(returnUrl) && Url.IsLocalUrl(returnUrl))
                 {

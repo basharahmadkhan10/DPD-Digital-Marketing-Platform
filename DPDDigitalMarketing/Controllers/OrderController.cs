@@ -13,15 +13,18 @@ namespace DPDDigitalMarketing.Controllers
         private readonly AppDbContext _context;
         private readonly UserManager<ApplicationUser> _userManager;
         private readonly IEmailMarketingService _emailService;
+        private readonly IMongoDbService _mongoService;
 
         public OrderController(
             AppDbContext context,
             UserManager<ApplicationUser> userManager,
-            IEmailMarketingService emailService)
+            IEmailMarketingService emailService,
+            IMongoDbService mongoService)
         {
             _context = context;
             _userManager = userManager;
             _emailService = emailService;
+            _mongoService = mongoService;
         }
 
         [Authorize]
@@ -121,6 +124,9 @@ namespace DPDDigitalMarketing.Controllers
             _context.Orders.Add(order);
             await _context.SaveChangesAsync();
 
+            // Persist order document in MongoDB Atlas
+            _ = Task.Run(() => _mongoService.SaveOrderAsync(order));
+
             var purchasedProductIds = cart.Select(i => i.ProductId).ToList();
             LibraryAccessHelper.UnlockProducts(HttpContext.Session, purchasedProductIds);
             if (!string.IsNullOrEmpty(order.CustomerEmail))
@@ -160,6 +166,9 @@ namespace DPDDigitalMarketing.Controllers
 
             _context.Orders.Add(order);
             await _context.SaveChangesAsync();
+
+            // Persist order document in MongoDB Atlas
+            _ = Task.Run(() => _mongoService.SaveOrderAsync(order));
 
             if (channel == "Amazon" && !string.IsNullOrEmpty(product.AmazonUrl))
             {
@@ -251,6 +260,9 @@ namespace DPDDigitalMarketing.Controllers
             _context.OrderItems.RemoveRange(_context.OrderItems);
             _context.Orders.RemoveRange(_context.Orders);
             await _context.SaveChangesAsync();
+
+            // Clear MongoDB Atlas orders
+            _ = Task.Run(() => _mongoService.DeleteAllOrdersAsync());
 
             CartSessionHelper.ClearCart(HttpContext.Session);
             HttpContext.Session.Remove("DPD_Unlocked_Products");

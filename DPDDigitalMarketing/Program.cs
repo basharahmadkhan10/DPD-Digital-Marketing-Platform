@@ -30,6 +30,7 @@ builder.Services.ConfigureApplicationCookie(options =>
 builder.Services.AddScoped<IAnalyticsService, AnalyticsService>();
 builder.Services.AddScoped<IEmailMarketingService, EmailMarketingService>();
 builder.Services.AddScoped<IDigitalLibraryService, DigitalLibraryService>();
+builder.Services.AddSingleton<IMongoDbService, MongoDbService>();
 
 builder.Services.AddDistributedMemoryCache();
 builder.Services.AddSession(options =>
@@ -167,7 +168,6 @@ using (var scope = app.Services.CreateScope())
         context.SaveChanges();
 
         var roleManager = services.GetRequiredService<RoleManager<IdentityRole>>();
-        var userManager = services.GetRequiredService<UserManager<ApplicationUser>>();
 
         if (!roleManager.RoleExistsAsync("Admin").GetAwaiter().GetResult())
         {
@@ -178,23 +178,16 @@ using (var scope = app.Services.CreateScope())
             roleManager.CreateAsync(new IdentityRole("Customer")).GetAwaiter().GetResult();
         }
 
-        var adminEmail = "admin@dpd.gov.in";
-        var adminUser = userManager.FindByEmailAsync(adminEmail).GetAwaiter().GetResult();
-        if (adminUser == null)
+        // Initialize and Sync MongoDB Atlas Cloud Collections
+        try
         {
-            adminUser = new ApplicationUser
-            {
-                UserName = adminEmail,
-                Email = adminEmail,
-                FullName = "DPD Chief Editor (Admin)",
-                EmailConfirmed = true,
-                CreatedAt = DateTime.UtcNow
-            };
-            var createRes = userManager.CreateAsync(adminUser, "Admin@123").GetAwaiter().GetResult();
-            if (createRes.Succeeded)
-            {
-                userManager.AddToRoleAsync(adminUser, "Admin").GetAwaiter().GetResult();
-            }
+            var mongoService = services.GetRequiredService<IMongoDbService>();
+            mongoService.InitializeAndSeedAsync(context).GetAwaiter().GetResult();
+        }
+        catch (Exception mEx)
+        {
+            var logger = services.GetRequiredService<ILogger<Program>>();
+            logger.LogWarning("MongoDB Atlas sync initialization note: {Message}", mEx.Message);
         }
     }
     catch (Exception ex)
