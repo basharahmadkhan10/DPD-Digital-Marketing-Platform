@@ -12,6 +12,7 @@ namespace DPDDigitalMarketing.Services
         Task SaveUserAsync(ApplicationUser user, string role);
         Task<BsonDocument?> FindUserByEmailAsync(string email);
         Task SaveSubscriberAsync(Subscriber subscriber);
+        Task DeleteUserByEmailAsync(string email);
         Task DeleteAllOrdersAsync();
     }
 }

@@ -153,24 +153,26 @@ namespace DPDDigitalMarketing.Services
                             _logger.LogInformation("Unique index status: {Message}", idxEx.Message);
                         }
 
-                        // Step C: Backup existing SQLite users to Atlas
+                        // Step C: Purge any local SQLite users that were deleted from MongoDB Atlas
+                        var cleanAtlasUsers = await usersCol.Find(new BsonDocument()).ToListAsync();
+                        var atlasEmails = cleanAtlasUsers
+                            .Where(d => d.Contains("email") && !string.IsNullOrWhiteSpace(d["email"].AsString))
+                            .Select(d => d["email"].AsString.Trim().ToLowerInvariant())
+                            .ToHashSet();
+
                         var localUsers = await userManager.Users.ToListAsync();
                         foreach (var lUser in localUsers)
                         {
-                            var email = (lUser.Email ?? "").Trim().ToLowerInvariant();
-                            if (string.IsNullOrEmpty(email)) continue;
-
-                            var existingAtlasUser = await FindUserByEmailAsync(email);
-                            if (existingAtlasUser == null || !existingAtlasUser.Contains("passwordHash") || string.IsNullOrEmpty(existingAtlasUser["passwordHash"].AsString))
+                            var lEmail = (lUser.Email ?? "").Trim().ToLowerInvariant();
+                            if (!string.IsNullOrEmpty(lEmail) && !atlasEmails.Contains(lEmail))
                             {
-                                var roles = await userManager.GetRolesAsync(lUser);
-                                var rName = roles.FirstOrDefault() ?? "Customer";
-                                await SaveUserAsync(lUser, rName);
+                                // User was deleted in MongoDB Atlas -> delete from local cache as well
+                                await userManager.DeleteAsync(lUser);
+                                _logger.LogInformation("Purged user {Email} from local SQLite because it was deleted in MongoDB Atlas.", lEmail);
                             }
                         }
 
-                        // Step D: Restore Atlas users into local memory/SQLite
-                        var cleanAtlasUsers = await usersCol.Find(new BsonDocument()).ToListAsync();
+                        // Step D: Restore/Update Atlas users into local memory/SQLite
                         foreach (var uDoc in cleanAtlasUsers)
                         {
                             var uEmail = uDoc.GetValue("email", "").AsString.Trim().ToLowerInvariant();
@@ -203,6 +205,17 @@ namespace DPDDigitalMarketing.Services
                                         }
                                         await userManager.AddToRoleAsync(restoredUser, role);
                                         _logger.LogInformation("Restored user {Email} from MongoDB Atlas into local Identity store.", uEmail);
+                                    }
+                                }
+                                else
+                                {
+                                    // Ensure local password hash is in sync with Atlas
+                                    var atlasHash = uDoc.GetValue("passwordHash", "").AsString;
+                                    if (!string.IsNullOrEmpty(atlasHash) && existing.PasswordHash != atlasHash)
+                                    {
+                                        existing.PasswordHash = atlasHash;
+                                        existing.SecurityStamp = uDoc.GetValue("securityStamp", existing.SecurityStamp ?? Guid.NewGuid().ToString()).AsString;
+                                        await userManager.UpdateAsync(existing);
                                     }
                                 }
                             }
@@ -349,6 +362,23 @@ namespace DPDDigitalMarketing.Services
             {
                 _logger.LogWarning("Error querying user from MongoDB Atlas: {Message}", ex.Message);
                 return null;
+            }
+        }
+
+        public async Task DeleteUserByEmailAsync(string email)
+        {
+            if (_database == null || string.IsNullOrWhiteSpace(email)) return;
+
+            try
+            {
+                var usersCol = _database.GetCollection<BsonDocument>("users");
+                var filter = Builders<BsonDocument>.Filter.Regex("email", new BsonRegularExpression($"^{Regex.Escape(email.Trim())}$", "i"));
+                await usersCol.DeleteManyAsync(filter);
+                _logger.LogInformation("Deleted user {Email} from MongoDB Atlas 'users' collection.", email);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning("Error deleting user from MongoDB Atlas: {Message}", ex.Message);
             }
         }
 

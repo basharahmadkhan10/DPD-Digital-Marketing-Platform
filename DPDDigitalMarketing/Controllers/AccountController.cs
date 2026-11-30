@@ -43,39 +43,62 @@ namespace DPDDigitalMarketing.Controllers
             }
 
             var normalizedEmail = (model.Email ?? "").Trim().ToLowerInvariant();
+
+            // 1. Authoritative check directly from MongoDB Atlas
+            var atlasDoc = await _mongoService.FindUserByEmailAsync(normalizedEmail);
             var user = await _userManager.FindByEmailAsync(normalizedEmail);
+
+            // If user does NOT exist in MongoDB Atlas (e.g. was deleted from Atlas):
+            if (atlasDoc == null)
+            {
+                // Purge any stale user remaining in local SQLite cache
+                if (user != null)
+                {
+                    await _userManager.DeleteAsync(user);
+                }
+                ModelState.AddModelError(string.Empty, "Invalid login credentials. User not found.");
+                return View(model);
+            }
+
+            // 2. User exists in Atlas -> ensure local Identity store is synced with Atlas credentials
             if (user == null)
             {
-                // Fallback check against MongoDB Atlas cloud store (handles Render container restarts/re-deployments)
-                var atlasDoc = await _mongoService.FindUserByEmailAsync(normalizedEmail);
-                if (atlasDoc != null)
+                var email = atlasDoc.GetValue("email", normalizedEmail).AsString.Trim().ToLowerInvariant();
+                var restored = new ApplicationUser
                 {
-                    var email = atlasDoc.GetValue("email", normalizedEmail).AsString.Trim().ToLowerInvariant();
-                    var restored = new ApplicationUser
-                    {
-                        Id = atlasDoc.GetValue("userId", Guid.NewGuid().ToString()).AsString,
-                        UserName = atlasDoc.GetValue("userName", email).AsString,
-                        Email = email,
-                        NormalizedEmail = email.ToUpperInvariant(),
-                        NormalizedUserName = atlasDoc.GetValue("userName", email).AsString.ToUpperInvariant(),
-                        FullName = atlasDoc.GetValue("fullName", "").AsString,
-                        PasswordHash = atlasDoc.GetValue("passwordHash", "").AsString,
-                        SecurityStamp = atlasDoc.GetValue("securityStamp", Guid.NewGuid().ToString()).AsString,
-                        ConcurrencyStamp = atlasDoc.GetValue("concurrencyStamp", Guid.NewGuid().ToString()).AsString,
-                        CreatedAt = atlasDoc.GetValue("createdAt", DateTime.UtcNow).ToUniversalTime()
-                    };
+                    Id = atlasDoc.GetValue("userId", Guid.NewGuid().ToString()).AsString,
+                    UserName = atlasDoc.GetValue("userName", email).AsString,
+                    Email = email,
+                    NormalizedEmail = email.ToUpperInvariant(),
+                    NormalizedUserName = atlasDoc.GetValue("userName", email).AsString.ToUpperInvariant(),
+                    FullName = atlasDoc.GetValue("fullName", "").AsString,
+                    PasswordHash = atlasDoc.GetValue("passwordHash", "").AsString,
+                    SecurityStamp = atlasDoc.GetValue("securityStamp", Guid.NewGuid().ToString()).AsString,
+                    ConcurrencyStamp = atlasDoc.GetValue("concurrencyStamp", Guid.NewGuid().ToString()).AsString,
+                    CreatedAt = atlasDoc.GetValue("createdAt", DateTime.UtcNow).ToUniversalTime()
+                };
 
-                    var cr = await _userManager.CreateAsync(restored);
-                    if (cr.Succeeded)
+                var cr = await _userManager.CreateAsync(restored);
+                if (cr.Succeeded)
+                {
+                    var role = atlasDoc.GetValue("role", "Customer").AsString;
+                    if (!await _roleManager.RoleExistsAsync(role))
                     {
-                        var role = atlasDoc.GetValue("role", "Customer").AsString;
-                        if (!await _roleManager.RoleExistsAsync(role))
-                        {
-                            await _roleManager.CreateAsync(new IdentityRole(role));
-                        }
-                        await _userManager.AddToRoleAsync(restored, role);
-                        user = restored;
+                        await _roleManager.CreateAsync(new IdentityRole(role));
                     }
+                    await _userManager.AddToRoleAsync(restored, role);
+                    user = restored;
+                }
+            }
+            else
+            {
+                // Sync password hash if updated directly in Atlas
+                var atlasHash = atlasDoc.GetValue("passwordHash", "").AsString;
+                if (!string.IsNullOrEmpty(atlasHash) && user.PasswordHash != atlasHash)
+                {
+                    user.PasswordHash = atlasHash;
+                    user.SecurityStamp = atlasDoc.GetValue("securityStamp", user.SecurityStamp ?? Guid.NewGuid().ToString()).AsString;
+                    await _userManager.UpdateAsync(user);
                 }
             }
 
