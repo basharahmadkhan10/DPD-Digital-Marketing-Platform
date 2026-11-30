@@ -42,14 +42,15 @@ namespace DPDDigitalMarketing.Controllers
                 return View(model);
             }
 
-            var user = await _userManager.FindByEmailAsync(model.Email);
+            var normalizedEmail = (model.Email ?? "").Trim().ToLowerInvariant();
+            var user = await _userManager.FindByEmailAsync(normalizedEmail);
             if (user == null)
             {
                 // Fallback check against MongoDB Atlas cloud store (handles Render container restarts/re-deployments)
-                var atlasDoc = await _mongoService.FindUserByEmailAsync(model.Email);
+                var atlasDoc = await _mongoService.FindUserByEmailAsync(normalizedEmail);
                 if (atlasDoc != null)
                 {
-                    var email = atlasDoc.GetValue("email", model.Email).AsString;
+                    var email = atlasDoc.GetValue("email", normalizedEmail).AsString.Trim().ToLowerInvariant();
                     var restored = new ApplicationUser
                     {
                         Id = atlasDoc.GetValue("userId", Guid.NewGuid().ToString()).AsString,
@@ -120,17 +121,19 @@ namespace DPDDigitalMarketing.Controllers
                 return View(model);
             }
 
-            var existingUser = await _userManager.FindByEmailAsync(model.Email);
-            if (existingUser != null)
+            var normalizedEmail = (model.Email ?? "").Trim().ToLowerInvariant();
+            var existingUser = await _userManager.FindByEmailAsync(normalizedEmail);
+            var existingAtlasUser = await _mongoService.FindUserByEmailAsync(normalizedEmail);
+            if (existingUser != null || existingAtlasUser != null)
             {
-                ModelState.AddModelError(string.Empty, "An account with this email address already exists.");
+                ModelState.AddModelError(string.Empty, "An account with this email address already exists. Please log in instead.");
                 return View(model);
             }
 
             var user = new ApplicationUser
             {
-                UserName = model.Email,
-                Email = model.Email,
+                UserName = normalizedEmail,
+                Email = normalizedEmail,
                 FullName = model.FullName,
                 CreatedAt = DateTime.UtcNow
             };

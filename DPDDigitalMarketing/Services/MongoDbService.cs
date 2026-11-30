@@ -102,7 +102,7 @@ namespace DPDDigitalMarketing.Services
                     }
                 }
 
-                // 3. User Accounts Two-Way Sync (Sync local SQLite users to Atlas, and Atlas users to SQLite)
+                // 3. User Accounts Deduplication & Two-Way Sync
                 using (var scope = serviceProvider.CreateScope())
                 {
                     var userManager = scope.ServiceProvider.GetService<UserManager<ApplicationUser>>();
@@ -111,11 +111,55 @@ namespace DPDDigitalMarketing.Services
 
                     if (userManager != null && roleManager != null)
                     {
-                        // Backup existing SQLite users to Atlas if not already saved with passwordHash
+                        // Step A: Clean up any existing duplicate documents in MongoDB Atlas 'users' collection
+                        var allAtlasUsers = await usersCol.Find(new BsonDocument()).ToListAsync();
+                        var groupedByEmail = allAtlasUsers
+                            .Where(d => d.Contains("email") && !string.IsNullOrWhiteSpace(d["email"].AsString))
+                            .GroupBy(d => d["email"].AsString.Trim().ToLowerInvariant())
+                            .ToList();
+
+                        foreach (var group in groupedByEmail)
+                        {
+                            if (group.Count() > 1)
+                            {
+                                // Keep the best document: one with passwordHash and newest creation
+                                var bestDoc = group
+                                    .OrderByDescending(d => d.Contains("passwordHash") && !string.IsNullOrEmpty(d["passwordHash"].AsString))
+                                    .ThenByDescending(d => d.Contains("createdAt") ? d["createdAt"].ToUniversalTime() : DateTime.MinValue)
+                                    .First();
+
+                                var bestId = bestDoc["_id"];
+                                foreach (var dup in group)
+                                {
+                                    if (dup["_id"] != bestId)
+                                    {
+                                        await usersCol.DeleteOneAsync(Builders<BsonDocument>.Filter.Eq("_id", dup["_id"]));
+                                        _logger.LogInformation("Removed duplicate Atlas user document {Id} for email {Email}", dup["_id"], group.Key);
+                                    }
+                                }
+                            }
+                        }
+
+                        // Step B: Ensure Unique Index on 'email' in MongoDB Atlas so duplicates are physically impossible
+                        try
+                        {
+                            var indexKeys = Builders<BsonDocument>.IndexKeys.Ascending("email");
+                            var indexOpts = new CreateIndexOptions { Unique = true, Name = "unique_email_idx" };
+                            await usersCol.Indexes.CreateOneAsync(new CreateIndexModel<BsonDocument>(indexKeys, indexOpts));
+                            _logger.LogInformation("Unique index on 'users.email' verified in MongoDB Atlas.");
+                        }
+                        catch (Exception idxEx)
+                        {
+                            _logger.LogInformation("Unique index status: {Message}", idxEx.Message);
+                        }
+
+                        // Step C: Backup existing SQLite users to Atlas
                         var localUsers = await userManager.Users.ToListAsync();
                         foreach (var lUser in localUsers)
                         {
-                            var email = lUser.Email ?? "";
+                            var email = (lUser.Email ?? "").Trim().ToLowerInvariant();
+                            if (string.IsNullOrEmpty(email)) continue;
+
                             var existingAtlasUser = await FindUserByEmailAsync(email);
                             if (existingAtlasUser == null || !existingAtlasUser.Contains("passwordHash") || string.IsNullOrEmpty(existingAtlasUser["passwordHash"].AsString))
                             {
@@ -125,11 +169,11 @@ namespace DPDDigitalMarketing.Services
                             }
                         }
 
-                        // Restore Atlas users into local memory/SQLite
-                        var atlasUsers = await usersCol.Find(new BsonDocument()).ToListAsync();
-                        foreach (var uDoc in atlasUsers)
+                        // Step D: Restore Atlas users into local memory/SQLite
+                        var cleanAtlasUsers = await usersCol.Find(new BsonDocument()).ToListAsync();
+                        foreach (var uDoc in cleanAtlasUsers)
                         {
-                            var uEmail = uDoc.GetValue("email", "").AsString;
+                            var uEmail = uDoc.GetValue("email", "").AsString.Trim().ToLowerInvariant();
                             if (!string.IsNullOrEmpty(uEmail))
                             {
                                 var existing = await userManager.FindByEmailAsync(uEmail);
@@ -260,16 +304,18 @@ namespace DPDDigitalMarketing.Services
 
         public async Task SaveUserAsync(ApplicationUser user, string role)
         {
-            if (_database == null) return;
+            if (_database == null || string.IsNullOrWhiteSpace(user.Email)) return;
 
             try
             {
                 var usersCol = _database.GetCollection<BsonDocument>("users");
+                var normalizedEmail = user.Email.Trim().ToLowerInvariant();
+
                 var doc = new BsonDocument
                 {
                     { "userId", user.Id },
-                    { "email", user.Email ?? "" },
-                    { "userName", user.UserName ?? "" },
+                    { "email", normalizedEmail },
+                    { "userName", user.UserName ?? normalizedEmail },
                     { "fullName", user.FullName ?? "" },
                     { "passwordHash", user.PasswordHash ?? "" },
                     { "securityStamp", user.SecurityStamp ?? "" },
@@ -278,9 +324,10 @@ namespace DPDDigitalMarketing.Services
                     { "createdAt", user.CreatedAt }
                 };
 
-                var filter = Builders<BsonDocument>.Filter.Eq("email", user.Email);
+                // Match strictly by email (case-insensitive regex) and replace or insert exactly ONE document
+                var filter = Builders<BsonDocument>.Filter.Regex("email", new BsonRegularExpression($"^{Regex.Escape(normalizedEmail)}$", "i"));
                 await usersCol.ReplaceOneAsync(filter, doc, new ReplaceOptions { IsUpsert = true });
-                _logger.LogInformation("User {Email} credentials backed up to MongoDB Atlas 'users' collection.", user.Email);
+                _logger.LogInformation("User {Email} credentials backed up to MongoDB Atlas 'users' collection.", normalizedEmail);
             }
             catch (Exception ex)
             {
