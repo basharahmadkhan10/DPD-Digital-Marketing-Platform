@@ -182,7 +182,7 @@ using (var scope = app.Services.CreateScope())
         try
         {
             var mongoService = services.GetRequiredService<IMongoDbService>();
-            mongoService.InitializeAndSeedAsync(context).GetAwaiter().GetResult();
+            mongoService.InitializeAndSeedAsync(context, services).GetAwaiter().GetResult();
         }
         catch (Exception mEx)
         {

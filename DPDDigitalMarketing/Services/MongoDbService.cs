@@ -1,5 +1,7 @@
+using System.Text.RegularExpressions;
 using MongoDB.Bson;
 using MongoDB.Driver;
+using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using DPDDigitalMarketing.Data;
 using DPDDigitalMarketing.Models;
@@ -36,14 +38,13 @@ namespace DPDDigitalMarketing.Services
             }
         }
 
-        public async Task InitializeAndSeedAsync(AppDbContext context)
+        public async Task InitializeAndSeedAsync(AppDbContext context, IServiceProvider serviceProvider)
         {
             if (_database == null) return;
 
             try
             {
                 _logger.LogInformation("Connecting to MongoDB Atlas Cluster and syncing collections...");
-                // Test ping
                 await _database.RunCommandAsync((Command<BsonDocument>)"{ping:1}");
                 IsConnected = true;
 
@@ -101,7 +102,71 @@ namespace DPDDigitalMarketing.Services
                     }
                 }
 
-                // 3. Restore existing orders from Atlas to SQLite (Crucial for Render container restarts!)
+                // 3. User Accounts Two-Way Sync (Sync local SQLite users to Atlas, and Atlas users to SQLite)
+                using (var scope = serviceProvider.CreateScope())
+                {
+                    var userManager = scope.ServiceProvider.GetService<UserManager<ApplicationUser>>();
+                    var roleManager = scope.ServiceProvider.GetService<RoleManager<IdentityRole>>();
+                    var usersCol = _database.GetCollection<BsonDocument>("users");
+
+                    if (userManager != null && roleManager != null)
+                    {
+                        // Backup existing SQLite users to Atlas if not already saved with passwordHash
+                        var localUsers = await userManager.Users.ToListAsync();
+                        foreach (var lUser in localUsers)
+                        {
+                            var email = lUser.Email ?? "";
+                            var existingAtlasUser = await FindUserByEmailAsync(email);
+                            if (existingAtlasUser == null || !existingAtlasUser.Contains("passwordHash") || string.IsNullOrEmpty(existingAtlasUser["passwordHash"].AsString))
+                            {
+                                var roles = await userManager.GetRolesAsync(lUser);
+                                var rName = roles.FirstOrDefault() ?? "Customer";
+                                await SaveUserAsync(lUser, rName);
+                            }
+                        }
+
+                        // Restore Atlas users into local memory/SQLite
+                        var atlasUsers = await usersCol.Find(new BsonDocument()).ToListAsync();
+                        foreach (var uDoc in atlasUsers)
+                        {
+                            var uEmail = uDoc.GetValue("email", "").AsString;
+                            if (!string.IsNullOrEmpty(uEmail))
+                            {
+                                var existing = await userManager.FindByEmailAsync(uEmail);
+                                if (existing == null)
+                                {
+                                    var restoredUser = new ApplicationUser
+                                    {
+                                        Id = uDoc.GetValue("userId", Guid.NewGuid().ToString()).AsString,
+                                        UserName = uDoc.GetValue("userName", uEmail).AsString,
+                                        Email = uEmail,
+                                        NormalizedEmail = uEmail.ToUpperInvariant(),
+                                        NormalizedUserName = uDoc.GetValue("userName", uEmail).AsString.ToUpperInvariant(),
+                                        FullName = uDoc.GetValue("fullName", "").AsString,
+                                        PasswordHash = uDoc.GetValue("passwordHash", "").AsString,
+                                        SecurityStamp = uDoc.GetValue("securityStamp", Guid.NewGuid().ToString()).AsString,
+                                        ConcurrencyStamp = uDoc.GetValue("concurrencyStamp", Guid.NewGuid().ToString()).AsString,
+                                        CreatedAt = uDoc.GetValue("createdAt", DateTime.UtcNow).ToUniversalTime()
+                                    };
+
+                                    var cr = await userManager.CreateAsync(restoredUser);
+                                    if (cr.Succeeded)
+                                    {
+                                        var role = uDoc.GetValue("role", "Customer").AsString;
+                                        if (!await roleManager.RoleExistsAsync(role))
+                                        {
+                                            await roleManager.CreateAsync(new IdentityRole(role));
+                                        }
+                                        await userManager.AddToRoleAsync(restoredUser, role);
+                                        _logger.LogInformation("Restored user {Email} from MongoDB Atlas into local Identity store.", uEmail);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 4. Restore existing orders from Atlas to SQLite (Crucial for Render container restarts!)
                 var ordersCol = _database.GetCollection<BsonDocument>("orders");
                 var atlasOrderCount = await ordersCol.CountDocumentsAsync(new BsonDocument());
                 var localOrderCount = await context.Orders.CountAsync();
@@ -206,18 +271,37 @@ namespace DPDDigitalMarketing.Services
                     { "email", user.Email ?? "" },
                     { "userName", user.UserName ?? "" },
                     { "fullName", user.FullName ?? "" },
+                    { "passwordHash", user.PasswordHash ?? "" },
+                    { "securityStamp", user.SecurityStamp ?? "" },
+                    { "concurrencyStamp", user.ConcurrencyStamp ?? "" },
                     { "role", role },
                     { "createdAt", user.CreatedAt }
                 };
 
-                // Upsert based on userId
-                var filter = Builders<BsonDocument>.Filter.Eq("userId", user.Id);
+                var filter = Builders<BsonDocument>.Filter.Eq("email", user.Email);
                 await usersCol.ReplaceOneAsync(filter, doc, new ReplaceOptions { IsUpsert = true });
-                _logger.LogInformation("User {Email} saved to MongoDB Atlas 'users' collection.", user.Email);
+                _logger.LogInformation("User {Email} credentials backed up to MongoDB Atlas 'users' collection.", user.Email);
             }
             catch (Exception ex)
             {
                 _logger.LogWarning("Could not persist user to MongoDB Atlas: {Message}", ex.Message);
+            }
+        }
+
+        public async Task<BsonDocument?> FindUserByEmailAsync(string email)
+        {
+            if (_database == null || string.IsNullOrWhiteSpace(email)) return null;
+
+            try
+            {
+                var usersCol = _database.GetCollection<BsonDocument>("users");
+                var filter = Builders<BsonDocument>.Filter.Regex("email", new BsonRegularExpression($"^{Regex.Escape(email.Trim())}$", "i"));
+                return await usersCol.Find(filter).FirstOrDefaultAsync();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning("Error querying user from MongoDB Atlas: {Message}", ex.Message);
+                return null;
             }
         }
 

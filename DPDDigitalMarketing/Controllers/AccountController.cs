@@ -45,6 +45,41 @@ namespace DPDDigitalMarketing.Controllers
             var user = await _userManager.FindByEmailAsync(model.Email);
             if (user == null)
             {
+                // Fallback check against MongoDB Atlas cloud store (handles Render container restarts/re-deployments)
+                var atlasDoc = await _mongoService.FindUserByEmailAsync(model.Email);
+                if (atlasDoc != null)
+                {
+                    var email = atlasDoc.GetValue("email", model.Email).AsString;
+                    var restored = new ApplicationUser
+                    {
+                        Id = atlasDoc.GetValue("userId", Guid.NewGuid().ToString()).AsString,
+                        UserName = atlasDoc.GetValue("userName", email).AsString,
+                        Email = email,
+                        NormalizedEmail = email.ToUpperInvariant(),
+                        NormalizedUserName = atlasDoc.GetValue("userName", email).AsString.ToUpperInvariant(),
+                        FullName = atlasDoc.GetValue("fullName", "").AsString,
+                        PasswordHash = atlasDoc.GetValue("passwordHash", "").AsString,
+                        SecurityStamp = atlasDoc.GetValue("securityStamp", Guid.NewGuid().ToString()).AsString,
+                        ConcurrencyStamp = atlasDoc.GetValue("concurrencyStamp", Guid.NewGuid().ToString()).AsString,
+                        CreatedAt = atlasDoc.GetValue("createdAt", DateTime.UtcNow).ToUniversalTime()
+                    };
+
+                    var cr = await _userManager.CreateAsync(restored);
+                    if (cr.Succeeded)
+                    {
+                        var role = atlasDoc.GetValue("role", "Customer").AsString;
+                        if (!await _roleManager.RoleExistsAsync(role))
+                        {
+                            await _roleManager.CreateAsync(new IdentityRole(role));
+                        }
+                        await _userManager.AddToRoleAsync(restored, role);
+                        user = restored;
+                    }
+                }
+            }
+
+            if (user == null)
+            {
                 ModelState.AddModelError(string.Empty, "Invalid login credentials. User not found.");
                 return View(model);
             }
@@ -117,8 +152,8 @@ namespace DPDDigitalMarketing.Controllers
                 HttpContext.Session.SetString("Customer_Email", user.Email ?? "");
                 TempData["SuccessMessage"] = "Account created successfully! Welcome to DPD Portal.";
 
-                // Persist user account into MongoDB Atlas
-                _ = Task.Run(() => _mongoService.SaveUserAsync(user, roleName));
+                // Persist user account with full credentials into MongoDB Atlas
+                await _mongoService.SaveUserAsync(user, roleName);
 
                 if (!string.IsNullOrEmpty(returnUrl) && Url.IsLocalUrl(returnUrl))
                 {
