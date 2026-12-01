@@ -9,11 +9,13 @@ namespace DPDDigitalMarketing.Controllers
     {
         private readonly IDigitalLibraryService _libraryService;
         private readonly AppDbContext _context;
+        private readonly IMongoDbService _mongoService;
 
-        public LibraryController(IDigitalLibraryService libraryService, AppDbContext context)
+        public LibraryController(IDigitalLibraryService libraryService, AppDbContext context, IMongoDbService mongoService)
         {
             _libraryService = libraryService;
             _context = context;
+            _mongoService = mongoService;
         }
 
         public IActionResult Index()
@@ -25,7 +27,7 @@ namespace DPDDigitalMarketing.Controllers
             var isAdmin = User.IsInRole("Admin");
             foreach (var issue in issues)
             {
-                if (isAdmin || LibraryAccessHelper.IsProductUnlocked(HttpContext.Session, issue.ProductId, userEmail, _context))
+                if (isAdmin || LibraryAccessHelper.IsProductUnlocked(HttpContext.Session, issue.ProductId, userEmail, _context, _mongoService))
                 {
                     unlockedIds.Add(issue.ProductId);
                 }
@@ -50,7 +52,7 @@ namespace DPDDigitalMarketing.Controllers
             }
 
             var userEmail = User.Identity?.Name ?? HttpContext.Session.GetString("Customer_Email");
-            var isUnlocked = User.IsInRole("Admin") || LibraryAccessHelper.IsProductUnlocked(HttpContext.Session, id, userEmail, _context);
+            var isUnlocked = User.IsInRole("Admin") || LibraryAccessHelper.IsProductUnlocked(HttpContext.Session, id, userEmail, _context, _mongoService);
 
             var activeSection = issue.Sections.FirstOrDefault(s => s.Id == section)
                                 ?? issue.Sections.FirstOrDefault();
@@ -73,7 +75,7 @@ namespace DPDDigitalMarketing.Controllers
             if (issue == null) return NotFound();
 
             var userEmail = User.Identity?.Name ?? HttpContext.Session.GetString("Customer_Email");
-            var isUnlocked = User.IsInRole("Admin") || LibraryAccessHelper.IsProductUnlocked(HttpContext.Session, id, userEmail, _context);
+            var isUnlocked = User.IsInRole("Admin") || LibraryAccessHelper.IsProductUnlocked(HttpContext.Session, id, userEmail, _context, _mongoService);
 
             if (!isUnlocked)
             {

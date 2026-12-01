@@ -37,6 +37,27 @@
                     @Model.Description
                 </p>
 
+                @if (ViewBag.IsPurchased == true)
+                {
+                    <div class="p-3 mb-4 rounded-4 bg-success-subtle border border-success d-flex align-items-center justify-content-between flex-wrap gap-2">
+                        <div class="d-flex align-items-center gap-2">
+                            <i class="bi bi-patch-check-fill text-success fs-4"></i>
+                            <div>
+                                <strong class="text-success d-block">You own this digital edition!</strong>
+                                <small class="text-muted">Verified from your permanent cloud purchases.</small>
+                            </div>
+                        </div>
+                        <div class="d-flex gap-2">
+                            <a asp-controller="Library" asp-action="Read" asp-route-id="@Model.Id" class="btn btn-success btn-sm rounded-pill px-3">
+                                <i class="bi bi-book-half me-1"></i> Read Issue
+                            </a>
+                            <a asp-controller="Library" asp-action="DownloadPdf" asp-route-id="@Model.Id" class="btn btn-outline-success btn-sm rounded-pill px-3">
+                                <i class="bi bi-download me-1"></i> Download PDF
+                            </a>
+                        </div>
+                    </div>
+                }
+
                 @if (!User.IsInRole("Admin"))
                 {
                     <!-- Multi-Channel Purchase Box (Core Requirement for Readers/Customers) -->

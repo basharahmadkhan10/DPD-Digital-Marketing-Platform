@@ -129,36 +129,29 @@ namespace DPDDigitalMarketing.Controllers
                 });
             }
 
+            var nextAtlasId = await _mongoService.GetNextOrderIdAsync();
+            var localMaxId = await _context.Orders.Select(o => (int?)o.Id).MaxAsync() ?? 0;
+            order.Id = Math.Max(nextAtlasId, localMaxId + 1);
+
             _context.Orders.Add(order);
-            await _context.SaveChangesAsync();
 
             // Attribute conversion and revenue to matching campaign
             if (!string.IsNullOrEmpty(referralSource))
             {
-                var srcRef = referralSource;
-                var totalPaid = order.TotalAmount;
-                _ = Task.Run(async () =>
+                var camp = await _context.Campaigns.FirstOrDefaultAsync(c =>
+                    c.Channel.ToLower() == referralSource.ToLower() ||
+                    c.CampaignName.ToLower().Contains(referralSource.ToLower()));
+                if (camp != null)
                 {
-                    try
-                    {
-                        using var scope = HttpContext.RequestServices.CreateScope();
-                        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
-                        var camp = await db.Campaigns.FirstOrDefaultAsync(c =>
-                            c.Channel.ToLower() == srcRef.ToLower() ||
-                            c.CampaignName.ToLower().Contains(srcRef.ToLower()));
-                        if (camp != null)
-                        {
-                            camp.Conversions += 1;
-                            camp.RevenueGenerated += totalPaid;
-                            await db.SaveChangesAsync();
-                        }
-                    }
-                    catch { }
-                });
+                    camp.Conversions += 1;
+                    camp.RevenueGenerated += order.TotalAmount;
+                }
             }
 
+            await _context.SaveChangesAsync();
+
             // Persist order document in MongoDB Atlas
-            _ = Task.Run(() => _mongoService.SaveOrderAsync(order));
+            await _mongoService.SaveOrderAsync(order);
 
             var purchasedProductIds = cart.Select(i => i.ProductId).ToList();
             LibraryAccessHelper.UnlockProducts(HttpContext.Session, purchasedProductIds);
@@ -197,11 +190,15 @@ namespace DPDDigitalMarketing.Controllers
                 UnitPrice = product.Price
             });
 
+            var nextAtlasId = await _mongoService.GetNextOrderIdAsync();
+            var localMaxId = await _context.Orders.Select(o => (int?)o.Id).MaxAsync() ?? 0;
+            order.Id = Math.Max(nextAtlasId, localMaxId + 1);
+
             _context.Orders.Add(order);
             await _context.SaveChangesAsync();
 
             // Persist order document in MongoDB Atlas
-            _ = Task.Run(() => _mongoService.SaveOrderAsync(order));
+            await _mongoService.SaveOrderAsync(order);
 
             if (channel == "Amazon" && !string.IsNullOrEmpty(product.AmazonUrl))
             {
@@ -222,6 +219,11 @@ namespace DPDDigitalMarketing.Controllers
                 .Include(o => o.OrderItems)
                 .ThenInclude(oi => oi.Product)
                 .FirstOrDefaultAsync(o => o.Id == id);
+
+            if (order == null)
+            {
+                order = await _mongoService.GetOrderByIdAsync(id);
+            }
 
             if (order == null) return NotFound();
 
@@ -246,6 +248,11 @@ namespace DPDDigitalMarketing.Controllers
                 .ThenInclude(oi => oi.Product)
                 .FirstOrDefaultAsync(o => o.Id == id);
 
+            if (order == null)
+            {
+                order = await _mongoService.GetOrderByIdAsync(id);
+            }
+
             if (order == null) return NotFound();
 
             var currentUser = await _userManager.GetUserAsync(User);
@@ -267,20 +274,31 @@ namespace DPDDigitalMarketing.Controllers
         {
             var currentUser = await _userManager.GetUserAsync(User);
             var isStaff = User.IsInRole("Admin");
+            var userEmail = currentUser?.Email ?? User.Identity?.Name ?? HttpContext.Session.GetString("Customer_Email");
 
-            var query = _context.Orders
-                .Include(o => o.OrderItems)
-                .ThenInclude(oi => oi.Product)
-                .OrderByDescending(o => o.OrderDate)
-                .AsQueryable();
+            // Query live orders directly from MongoDB Atlas cloud database
+            var orders = isStaff
+                ? await _mongoService.GetOrdersAsync()
+                : await _mongoService.GetOrdersAsync(userEmail);
 
-            if (!isStaff && currentUser != null)
+            // Fallback to local context if Atlas returned empty but local has records
+            if ((orders == null || !orders.Any()) && _context.Orders.Any())
             {
-                var userEmail = (currentUser.Email ?? "").ToLower();
-                query = query.Where(o => o.CustomerEmail.ToLower() == userEmail);
+                var query = _context.Orders
+                    .Include(o => o.OrderItems)
+                    .ThenInclude(oi => oi.Product)
+                    .OrderByDescending(o => o.OrderDate)
+                    .AsQueryable();
+
+                if (!isStaff && !string.IsNullOrEmpty(userEmail))
+                {
+                    var filterEmail = userEmail.ToLower();
+                    query = query.Where(o => o.CustomerEmail.ToLower() == filterEmail);
+                }
+
+                orders = await query.ToListAsync();
             }
 
-            var orders = await query.ToListAsync();
             ViewBag.IsStaff = isStaff;
             return View(orders);
         }
@@ -295,7 +313,7 @@ namespace DPDDigitalMarketing.Controllers
             await _context.SaveChangesAsync();
 
             // Clear MongoDB Atlas orders
-            _ = Task.Run(() => _mongoService.DeleteAllOrdersAsync());
+            await _mongoService.DeleteAllOrdersAsync();
 
             CartSessionHelper.ClearCart(HttpContext.Session);
             HttpContext.Session.Remove("DPD_Unlocked_Products");

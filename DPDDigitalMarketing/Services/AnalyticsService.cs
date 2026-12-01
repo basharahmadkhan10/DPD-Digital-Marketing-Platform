@@ -6,18 +6,24 @@ namespace DPDDigitalMarketing.Services
     public class AnalyticsService : IAnalyticsService
     {
         private readonly AppDbContext _context;
+        private readonly IMongoDbService _mongoService;
 
-        public AnalyticsService(AppDbContext context)
+        public AnalyticsService(AppDbContext context, IMongoDbService mongoService)
         {
             _context = context;
+            _mongoService = mongoService;
         }
 
         public async Task<List<ChannelSalesSummary>> GetSalesByChannelAsync()
         {
-
-            var ordersWithItems = await _context.Orders
-                .Include(o => o.OrderItems)
-                .ToListAsync();
+            // Read orders directly from MongoDB Atlas cloud database
+            var ordersWithItems = await _mongoService.GetOrdersAsync();
+            if (!ordersWithItems.Any())
+            {
+                ordersWithItems = await _context.Orders
+                    .Include(o => o.OrderItems)
+                    .ToListAsync();
+            }
 
             var channelData = ordersWithItems
                 .GroupBy(o => o.SaleChannel)
@@ -74,12 +80,18 @@ namespace DPDDigitalMarketing.Services
         public async Task<DashboardSummary> GetDashboardSummaryAsync()
         {
             var channelSales = await GetSalesByChannelAsync();
-            var confirmedRevenue = await _context.Orders
-                .Where(o => o.Status == "Completed")
-                .SumAsync(o => o.TotalAmount);
+            var allOrders = await _mongoService.GetOrdersAsync();
+            if (!allOrders.Any())
+            {
+                allOrders = await _context.Orders.Include(o => o.OrderItems).ToListAsync();
+            }
 
-            var totalOrders = await _context.Orders.CountAsync(o => o.Status == "Completed");
-            var totalLeads = await _context.Orders.CountAsync(o => o.Status != "Completed");
+            var confirmedRevenue = allOrders
+                .Where(o => o.Status == "Completed")
+                .Sum(o => o.TotalAmount);
+
+            var totalOrders = allOrders.Count(o => o.Status == "Completed");
+            var totalLeads = allOrders.Count(o => o.Status != "Completed");
             var subscriberCount = await _context.Subscribers.CountAsync();
             var activeCampaigns = await _context.Campaigns.CountAsync(c => c.Status == "Active");
 

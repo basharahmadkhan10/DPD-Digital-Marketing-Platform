@@ -3,16 +3,19 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using DPDDigitalMarketing.Data;
 using DPDDigitalMarketing.Models;
+using DPDDigitalMarketing.Services;
 
 namespace DPDDigitalMarketing.Controllers
 {
     public class ProductController : Controller
     {
         private readonly AppDbContext _context;
+        private readonly IMongoDbService _mongoService;
 
-        public ProductController(AppDbContext context)
+        public ProductController(AppDbContext context, IMongoDbService mongoService)
         {
             _context = context;
+            _mongoService = mongoService;
         }
 
         public async Task<IActionResult> Index(string? category, string? search, string? language)
@@ -53,6 +56,10 @@ namespace DPDDigitalMarketing.Controllers
             {
                 return NotFound();
             }
+
+            var userEmail = User.Identity?.Name ?? HttpContext.Session.GetString("Customer_Email");
+            var isPurchased = !string.IsNullOrEmpty(userEmail) && await _mongoService.HasUserPurchasedProductAsync(userEmail, id);
+            ViewBag.IsPurchased = isPurchased;
 
             return View(product);
         }

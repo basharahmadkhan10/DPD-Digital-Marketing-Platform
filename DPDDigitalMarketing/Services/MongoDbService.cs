@@ -223,47 +223,71 @@ namespace DPDDigitalMarketing.Services
                     }
                 }
 
-                // 4. Restore existing orders from Atlas to SQLite (Crucial for Render container restarts!)
+                // 4. Differential Sync for Orders: Restore any orders from MongoDB Atlas that are missing locally
                 var ordersCol = _database.GetCollection<BsonDocument>("orders");
                 var atlasOrderCount = await ordersCol.CountDocumentsAsync(new BsonDocument());
-                var localOrderCount = await context.Orders.CountAsync();
 
-                if (atlasOrderCount > 0 && localOrderCount == 0)
+                if (atlasOrderCount > 0)
                 {
-                    _logger.LogInformation("Restoring {Count} orders from MongoDB Atlas into local memory...", atlasOrderCount);
                     var atlasOrders = await ordersCol.Find(new BsonDocument()).ToListAsync();
+                    var localOrderIds = await context.Orders.Select(o => o.Id).ToListAsync();
+                    var localOrderSet = localOrderIds.ToHashSet();
 
+                    var validProductIds = await context.Products.Select(p => p.Id).ToListAsync();
+                    var validProductSet = validProductIds.ToHashSet();
+
+                    int restoredCount = 0;
                     foreach (var doc in atlasOrders)
                     {
-                        var order = new Order
+                        var oId = doc.GetValue("orderId", 0).ToInt32();
+                        if (oId > 0 && !localOrderSet.Contains(oId))
                         {
-                            CustomerName = doc.GetValue("customerName", "Guest").AsString,
-                            CustomerEmail = doc.GetValue("customerEmail", "").AsString,
-                            TotalAmount = (decimal)doc.GetValue("totalAmount", 0.0).ToDouble(),
-                            SaleChannel = doc.GetValue("saleChannel", "Website").AsString,
-                            Status = doc.GetValue("status", "Completed").AsString,
-                            OrderDate = doc.GetValue("orderDate", DateTime.UtcNow).ToUniversalTime()
-                        };
-
-                        if (doc.Contains("items") && doc["items"].IsBsonArray)
-                        {
-                            foreach (var itemVal in doc["items"].AsBsonArray)
+                            var order = new Order
                             {
-                                var itemDoc = itemVal.AsBsonDocument;
-                                order.OrderItems.Add(new OrderItem
-                                {
-                                    ProductId = itemDoc.GetValue("productId", 1).AsInt32,
-                                    Quantity = itemDoc.GetValue("quantity", 1).AsInt32,
-                                    UnitPrice = (decimal)itemDoc.GetValue("unitPrice", 20.0).ToDouble()
-                                });
-                            }
-                        }
+                                Id = oId,
+                                CustomerName = doc.GetValue("customerName", "Customer").AsString,
+                                CustomerEmail = doc.GetValue("customerEmail", "").AsString,
+                                CustomerPhone = doc.GetValue("customerPhone", "").AsString,
+                                ShippingAddress = doc.GetValue("shippingAddress", "").AsString,
+                                TotalAmount = (decimal)doc.GetValue("totalAmount", 0.0).ToDouble(),
+                                SaleChannel = doc.GetValue("saleChannel", "Website").AsString,
+                                Status = doc.GetValue("status", "Completed").AsString,
+                                OrderDate = doc.GetValue("orderDate", DateTime.UtcNow).ToUniversalTime(),
+                                OrderItems = new List<OrderItem>()
+                            };
 
-                        context.Orders.Add(order);
+                            if (doc.Contains("items") && doc["items"].IsBsonArray)
+                            {
+                                foreach (var itemVal in doc["items"].AsBsonArray)
+                                {
+                                    if (itemVal.IsBsonDocument)
+                                    {
+                                        var itemDoc = itemVal.AsBsonDocument;
+                                        var pId = itemDoc.GetValue("productId", 1).ToInt32();
+                                        if (validProductSet.Contains(pId))
+                                        {
+                                            order.OrderItems.Add(new OrderItem
+                                            {
+                                                ProductId = pId,
+                                                Quantity = itemDoc.GetValue("quantity", 1).ToInt32(),
+                                                UnitPrice = (decimal)itemDoc.GetValue("unitPrice", 20.0).ToDouble()
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+
+                            context.Orders.Add(order);
+                            localOrderSet.Add(oId);
+                            restoredCount++;
+                        }
                     }
 
-                    await context.SaveChangesAsync();
-                    _logger.LogInformation("Successfully restored {Count} orders from MongoDB Atlas!", atlasOrders.Count);
+                    if (restoredCount > 0)
+                    {
+                        await context.SaveChangesAsync();
+                        _logger.LogInformation("Successfully restored {Count} missing orders from MongoDB Atlas into local store!", restoredCount);
+                    }
                 }
             }
             catch (Exception ex)
@@ -306,7 +330,8 @@ namespace DPDDigitalMarketing.Services
                     { "items", itemsArray }
                 };
 
-                await ordersCol.InsertOneAsync(doc);
+                var filter = Builders<BsonDocument>.Filter.Eq("orderId", order.Id);
+                await ordersCol.ReplaceOneAsync(filter, doc, new ReplaceOptions { IsUpsert = true });
                 _logger.LogInformation("Saved order #{Id} to MongoDB Atlas 'orders' collection.", order.Id);
             }
             catch (Exception ex)
@@ -404,6 +429,175 @@ namespace DPDDigitalMarketing.Services
             {
                 _logger.LogWarning("Could not persist subscriber to MongoDB Atlas: {Message}", ex.Message);
             }
+        }
+
+        public async Task<List<Order>> GetOrdersAsync(string? customerEmail = null)
+        {
+            var list = new List<Order>();
+            if (_database == null) return list;
+
+            try
+            {
+                var ordersCol = _database.GetCollection<BsonDocument>("orders");
+                FilterDefinition<BsonDocument> filter = new BsonDocument();
+
+                if (!string.IsNullOrWhiteSpace(customerEmail))
+                {
+                    filter = Builders<BsonDocument>.Filter.Regex("customerEmail", new BsonRegularExpression($"^{Regex.Escape(customerEmail.Trim())}$", "i"));
+                }
+
+                var sort = Builders<BsonDocument>.Sort.Descending("orderDate");
+                var docs = await ordersCol.Find(filter).Sort(sort).ToListAsync();
+
+                foreach (var doc in docs)
+                {
+                    var order = new Order
+                    {
+                        Id = doc.GetValue("orderId", 0).ToInt32(),
+                        CustomerName = doc.GetValue("customerName", "Customer").AsString,
+                        CustomerEmail = doc.GetValue("customerEmail", "").AsString,
+                        CustomerPhone = doc.GetValue("customerPhone", "").AsString,
+                        ShippingAddress = doc.GetValue("shippingAddress", "").AsString,
+                        TotalAmount = (decimal)doc.GetValue("totalAmount", 0.0).ToDouble(),
+                        SaleChannel = doc.GetValue("saleChannel", "Website").AsString,
+                        Status = doc.GetValue("status", "Completed").AsString,
+                        OrderDate = doc.GetValue("orderDate", DateTime.UtcNow).ToUniversalTime(),
+                        OrderItems = new List<OrderItem>()
+                    };
+
+                    if (doc.Contains("items") && doc["items"].IsBsonArray)
+                    {
+                        foreach (var itemVal in doc["items"].AsBsonArray)
+                        {
+                            if (itemVal.IsBsonDocument)
+                            {
+                                var itemDoc = itemVal.AsBsonDocument;
+                                order.OrderItems.Add(new OrderItem
+                                {
+                                    OrderId = order.Id,
+                                    ProductId = itemDoc.GetValue("productId", 0).ToInt32(),
+                                    Quantity = itemDoc.GetValue("quantity", 1).ToInt32(),
+                                    UnitPrice = (decimal)itemDoc.GetValue("unitPrice", 0.0).ToDouble(),
+                                    Product = new Product
+                                    {
+                                        Id = itemDoc.GetValue("productId", 0).ToInt32(),
+                                        Title = itemDoc.GetValue("productTitle", "DPD Publication").AsString,
+                                        Price = (decimal)itemDoc.GetValue("unitPrice", 0.0).ToDouble()
+                                    }
+                                });
+                            }
+                        }
+                    }
+
+                    list.Add(order);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning("Error fetching orders directly from MongoDB Atlas: {Message}", ex.Message);
+            }
+
+            return list;
+        }
+
+        public async Task<Order?> GetOrderByIdAsync(int orderId)
+        {
+            if (_database == null) return null;
+
+            try
+            {
+                var ordersCol = _database.GetCollection<BsonDocument>("orders");
+                var filter = Builders<BsonDocument>.Filter.Eq("orderId", orderId);
+                var doc = await ordersCol.Find(filter).FirstOrDefaultAsync();
+                if (doc == null) return null;
+
+                var order = new Order
+                {
+                    Id = doc.GetValue("orderId", orderId).ToInt32(),
+                    CustomerName = doc.GetValue("customerName", "Customer").AsString,
+                    CustomerEmail = doc.GetValue("customerEmail", "").AsString,
+                    CustomerPhone = doc.GetValue("customerPhone", "").AsString,
+                    ShippingAddress = doc.GetValue("shippingAddress", "").AsString,
+                    TotalAmount = (decimal)doc.GetValue("totalAmount", 0.0).ToDouble(),
+                    SaleChannel = doc.GetValue("saleChannel", "Website").AsString,
+                    Status = doc.GetValue("status", "Completed").AsString,
+                    OrderDate = doc.GetValue("orderDate", DateTime.UtcNow).ToUniversalTime(),
+                    OrderItems = new List<OrderItem>()
+                };
+
+                if (doc.Contains("items") && doc["items"].IsBsonArray)
+                {
+                    foreach (var itemVal in doc["items"].AsBsonArray)
+                    {
+                        if (itemVal.IsBsonDocument)
+                        {
+                            var itemDoc = itemVal.AsBsonDocument;
+                            order.OrderItems.Add(new OrderItem
+                            {
+                                OrderId = order.Id,
+                                ProductId = itemDoc.GetValue("productId", 0).ToInt32(),
+                                Quantity = itemDoc.GetValue("quantity", 1).ToInt32(),
+                                UnitPrice = (decimal)itemDoc.GetValue("unitPrice", 0.0).ToDouble(),
+                                Product = new Product
+                                {
+                                    Id = itemDoc.GetValue("productId", 0).ToInt32(),
+                                    Title = itemDoc.GetValue("productTitle", "DPD Publication").AsString,
+                                    Price = (decimal)itemDoc.GetValue("unitPrice", 0.0).ToDouble()
+                                }
+                            });
+                        }
+                    }
+                }
+
+                return order;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning("Error fetching order #{Id} from MongoDB Atlas: {Message}", orderId, ex.Message);
+                return null;
+            }
+        }
+
+        public async Task<bool> HasUserPurchasedProductAsync(string? email, int productId)
+        {
+            if (_database == null || string.IsNullOrWhiteSpace(email)) return false;
+
+            try
+            {
+                var ordersCol = _database.GetCollection<BsonDocument>("orders");
+                var filter = Builders<BsonDocument>.Filter.And(
+                    Builders<BsonDocument>.Filter.Regex("customerEmail", new BsonRegularExpression($"^{Regex.Escape(email.Trim())}$", "i")),
+                    Builders<BsonDocument>.Filter.Eq("status", "Completed"),
+                    Builders<BsonDocument>.Filter.ElemMatch("items", Builders<BsonDocument>.Filter.Eq("productId", productId))
+                );
+
+                return await ordersCol.Find(filter).AnyAsync();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning("Error verifying purchase status directly from MongoDB Atlas: {Message}", ex.Message);
+                return false;
+            }
+        }
+
+        public async Task<int> GetNextOrderIdAsync()
+        {
+            if (_database == null) return 1001;
+
+            try
+            {
+                var ordersCol = _database.GetCollection<BsonDocument>("orders");
+                var sort = Builders<BsonDocument>.Sort.Descending("orderId");
+                var highest = await ordersCol.Find(new BsonDocument()).Sort(sort).Limit(1).FirstOrDefaultAsync();
+                if (highest != null && highest.Contains("orderId"))
+                {
+                    var maxId = highest["orderId"].ToInt32();
+                    if (maxId >= 1) return maxId + 1;
+                }
+            }
+            catch { }
+
+            return 1001;
         }
 
         public async Task DeleteAllOrdersAsync()
